@@ -24,6 +24,12 @@ from flink_agents.api.runner_context import RunnerContext
 
 # Sensory-memory key; checkpointed state, so the name must not change.
 RETRY_STATS_CONTEXT = "_RETRY_STATS_CONTEXT"
+# pemja 0.5.7 workaround: materialize values before mutating memory state.
+
+def _load_retry_stats_context(sensory_memory: MemoryObject) -> dict:
+    context = sensory_memory.get(RETRY_STATS_CONTEXT) or {}
+    return {str(key): dict(stats) for key, stats in context.items()}
+
 
 
 def accumulate(
@@ -34,13 +40,15 @@ def accumulate(
 ) -> None:
     """Accumulate retry stats for a given initial request across tool call rounds."""
     key = str(initial_request_id)
-    retry_stats_context = sensory_memory.get(RETRY_STATS_CONTEXT) or {}
-    stats = retry_stats_context.get(
-        key,
-        {
-            "total_retry_count": 0,
-            "total_retry_wait_ms": 0,
-        },
+    retry_stats_context = _load_retry_stats_context(sensory_memory)
+    stats = dict(
+        retry_stats_context.get(
+            key,
+            {
+                "total_retry_count": 0,
+                "total_retry_wait_ms": 0,
+            },
+        )
     )
     stats["total_retry_count"] += retry_count
     stats["total_retry_wait_ms"] += retry_wait_ms
@@ -50,13 +58,15 @@ def accumulate(
 
 def get(sensory_memory: MemoryObject, initial_request_id: UUID) -> dict:
     """Get accumulated retry stats for a given initial request."""
-    retry_stats_context = sensory_memory.get(RETRY_STATS_CONTEXT) or {}
-    return retry_stats_context.get(
-        str(initial_request_id),
-        {
-            "total_retry_count": 0,
-            "total_retry_wait_ms": 0,
-        },
+    retry_stats_context = _load_retry_stats_context(sensory_memory)
+    return dict(
+        retry_stats_context.get(
+            str(initial_request_id),
+            {
+                "total_retry_count": 0,
+                "total_retry_wait_ms": 0,
+            },
+        )
     )
 
 

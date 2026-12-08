@@ -26,6 +26,36 @@ from functools import wraps
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Sequence, cast
 from uuid import UUID
 
+
+# --- BEGIN pemja 0.5.7 workaround (auto-applied by flinkagent/scripts) ---
+# Java Map/List cross the JNI boundary as pemja.PyJDict / PyJList, which are
+# NOT subclasses of dict/list. pydantic.model_validate and the checkpoint-stable
+# memory validator (type(v) is dict/list) both reject them. Materialize them
+# recursively into native dict/list before validation or memory writes.
+def _to_native(obj):
+    if obj is None or type(obj) in (bool, int, float, str, bytes):
+        return obj
+    if type(obj) is dict:
+        return {str(k): _to_native(v) for k, v in obj.items()}
+    if type(obj) is list:
+        return [_to_native(v) for v in obj]
+    if hasattr(obj, "items"):
+        try:
+            return {str(k): _to_native(v) for k, v in obj.items()}
+        except Exception:
+            pass
+    if (
+        not isinstance(obj, (str, bytes))
+        and hasattr(obj, "__getitem__")
+        and hasattr(obj, "__iter__")
+    ):
+        try:
+            return [_to_native(v) for v in obj]
+        except Exception:
+            pass
+    return obj
+# --- END pemja 0.5.7 workaround ---
+
 from pydantic import BaseModel
 from pyflink.common import Row
 from pyflink.common.typeinfo import RowTypeInfo
@@ -252,9 +282,9 @@ def _clear_request_context(memory: MemoryObject, request_id: UUID) -> None:
         RETRY_STATS_CONTEXT,
         budget_utils.LOOP_BUDGET_CONTEXT,
     ):
-        context = dict(memory.get(key) or {})
+        context = _to_native(memory.get(key) or {})
         if context.pop(str(request_id), None) is not None:
-            memory.set(key, context)
+            memory.set(key, _to_native(context))
     routing_executor.clear_routing_metadata(memory, request_id)
 
 
@@ -291,13 +321,13 @@ def _update_tool_call_context(
     #  to store and remove the specific tool context directly.
 
     key = str(initial_request_id)
-    tool_call_context = sensory_memory.get(_TOOL_CALL_CONTEXT) or {}
+    tool_call_context = _to_native(sensory_memory.get(_TOOL_CALL_CONTEXT) or {})
     if key not in tool_call_context and initial_messages is not None:
         tool_call_context[key] = _serialize_messages(initial_messages)
 
     tool_call_context[key].extend(_serialize_messages(added_messages))
 
-    sensory_memory.set(_TOOL_CALL_CONTEXT, tool_call_context)
+    sensory_memory.set(_TOOL_CALL_CONTEXT, _to_native(tool_call_context))
     return _deserialize_messages(tool_call_context[key])
 
 
@@ -346,7 +376,7 @@ def _save_tool_request_event_context(
     user_context: dict[str, Any] | None = None,
 ) -> None:
     """Save the context for a specific tool request event."""
-    stored = sensory_memory.get(_TOOL_REQUEST_EVENT_CONTEXT) or {}
+    stored = _to_native(sensory_memory.get(_TOOL_REQUEST_EVENT_CONTEXT) or {})
     entry = {
         "initial_request_id": str(initial_request_id),
         "model": model,
@@ -361,23 +391,23 @@ def _save_tool_request_event_context(
     if user_context is not None:
         entry[_USER_CONTEXT] = _serialize_user_context(user_context)
     stored[str(tool_request_event_id)] = entry
-    sensory_memory.set(_TOOL_REQUEST_EVENT_CONTEXT, stored)
+    sensory_memory.set(_TOOL_REQUEST_EVENT_CONTEXT, _to_native(stored))
 
 
 def _get_tool_request_event_context(
     sensory_memory: MemoryObject, request_id: UUID
 ) -> Dict:
     """Get and remove the context for a specific tool request event."""
-    context = dict(sensory_memory.get(_TOOL_REQUEST_EVENT_CONTEXT) or {})
+    context = _to_native(dict(sensory_memory.get(_TOOL_REQUEST_EVENT_CONTEXT) or {}))
     removed_context = context.pop(str(request_id), {})
-    sensory_memory.set(_TOOL_REQUEST_EVENT_CONTEXT, context)
+    sensory_memory.set(_TOOL_REQUEST_EVENT_CONTEXT, _to_native(context))
     if removed_context:
         removed_context["initial_request_id"] = UUID(
             removed_context["initial_request_id"]
         )
         output_schema = removed_context["output_schema"]
         removed_context["output_schema"] = (
-            OutputSchema.model_validate(output_schema)
+            OutputSchema.model_validate(_to_native(output_schema))
             if output_schema is not None
             else None
         )
