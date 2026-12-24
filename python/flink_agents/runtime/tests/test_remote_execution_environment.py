@@ -33,11 +33,17 @@ from pyflink.datastream import KeyedStream, StreamExecutionEnvironment
 from pyflink.table import DataTypes, Schema, StreamTableEnvironment
 
 from flink_agents.api.agents.agent import Agent
+from flink_agents.api.configuration import ConfigOption
+from flink_agents.api.decorators import hook
 from flink_agents.api.events.event import Event
+from flink_agents.api.hooks import HookContext, HookTarget
 from flink_agents.api.resource import ResourceType
 from flink_agents.api.runner_context import RunnerContext
 from flink_agents.api.skills import Skills
+from flink_agents.api.yaml.loader import build_agents
+from flink_agents.plan.agent_plan import AgentPlan
 from flink_agents.plan.configuration import AgentConfiguration
+from flink_agents.plan.function import PythonFunction
 from flink_agents.runtime.output_type_utils import (
     infer_row_type_info,
     schema_to_row_type_info,
@@ -83,6 +89,80 @@ def _remote_builder() -> RemoteAgentBuilder:
     return remote_env.from_datastream(
         input=MagicMock(), key_selector=lambda record: record["key"]
     )
+
+
+class _LocalHookAgent(Agent):
+    @hook
+    @staticmethod
+    def audit(ctx: HookContext) -> HookContext:
+        return ctx
+
+
+def _shared_hook(ctx: HookContext) -> HookContext:
+    return ctx
+
+
+def test_shared_yaml_hook_scope_and_binding(tmp_path) -> None:
+    shared_file = tmp_path / "shared.yaml"
+    shared = f"{__name__}:_shared_hook"
+    local_hook = f"{__name__}:_LocalHookAgent.audit"
+    shared_file.write_text(
+        f"hooks:\n  - {{name: audit, type: python, function: '{shared}'}}\n"
+        f"  - {{name: metrics, type: python, function: '{shared}'}}\n"
+        "agents:\n  - name: local\n    hooks:\n"
+        f"      - {{name: audit, type: python, function: '{local_hook}'}}\n"
+    )
+    agents, resources, _ = build_agents(shared_file)
+
+    def compile_agent(agent: Agent) -> AgentPlan:
+        builder = RemoteAgentBuilder(
+            input=MagicMock(),
+            config=AgentConfiguration(),
+            resources=resources,
+            agents={},
+        )
+        with patch(
+            "flink_agents.runtime.remote_execution_environment.invoke_method",
+            return_value=None,
+        ) as validate:
+            builder.apply(agent)
+        return AgentPlan.model_validate_json(validate.call_args.args[3][0])
+
+    def implementation(plan: AgentPlan, name: str) -> PythonFunction:
+        func = (
+            plan.resource_providers[ResourceType.HOOK][name]
+            .provide(None, plan.config)
+            .function
+        )
+        assert isinstance(func, PythonFunction)
+        return func
+
+    local = _LocalHookAgent()
+    local.add_hooks(HookTarget.tools(["search"]), hook_point="custom", hooks=["audit"])
+    local_plan = compile_agent(local)
+    assert implementation(local_plan, "audit").as_callable() is _LocalHookAgent.audit
+    assert implementation(local_plan, "metrics").as_callable() is _shared_hook
+
+    assert (
+        implementation(compile_agent(agents["local"]), "audit").as_callable()
+        is _LocalHookAgent.audit
+    )
+
+    consumer = Agent()
+    assert not compile_agent(consumer).hook_bindings
+    consumer.add_hooks(
+        HookTarget.tools(["search"]), hook_point="custom", hooks=["audit"]
+    )
+    shared_plan = compile_agent(consumer)
+    assert implementation(shared_plan, "audit").as_callable() is _shared_hook
+    assert [binding.hooks for binding in shared_plan.hook_bindings] == [("audit",)]
+
+    duplicate = _LocalHookAgent()
+    duplicate.add_resource(
+        "audit", ResourceType.HOOK, resources[ResourceType.HOOK]["audit"]
+    )
+    with pytest.raises(ValueError, match="Duplicate hook name: audit"):
+        compile_agent(duplicate)
 
 
 @pytest.mark.parametrize("is_flink_2", [False, True])
@@ -222,7 +302,7 @@ def test_remote_execution_environment_prioritizes_legacy_config() -> None:
             # Verify that configuration was loaded from flink-conf.yaml (legacy)
             config = remote_env.get_config()
             assert config.get_str("database.host") == "legacy-host"
-            assert config.get_int("database.port") == 1234
+            assert config.get(ConfigOption("database.port", int)) == 1234
 
         finally:
             # Restore original environment variable
@@ -265,7 +345,7 @@ def test_remote_execution_environment_flink_2_ignores_legacy_config() -> None:
 
             config = remote_env.get_config()
             assert config.get_str("database.host") == "config-host"
-            assert config.get_int("database.port") == 9999
+            assert config.get(ConfigOption("database.port", int)) == 9999
 
         finally:
             if original_env is None:
@@ -431,10 +511,10 @@ def test_apply_rejects_structure_before_java_validation() -> None:
 
 def _verify_config(config: AgentConfiguration) -> None:
     assert config.get_str("database.host") == "localhost"
-    assert config.get_int("database.port") == 5432
+    assert config.get(ConfigOption("database.port", int)) == 5432
     assert config.get_str("api.endpoint") == "/api/v1"
-    assert config.get_float("api.timeout") == 30.0
-    assert config.get_bool("debug") is True
+    assert config.get(ConfigOption("api.timeout", float)) == 30.0
+    assert config.get(ConfigOption("debug", bool)) is True
 
 
 def test_to_datastream_submits_java_validated_plan_json() -> None:

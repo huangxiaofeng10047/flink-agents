@@ -34,7 +34,7 @@ from flink_agents.api.chat_message import ChatMessage
 from flink_agents.api.chat_result import ChatResult
 from flink_agents.api.configuration import ReadableConfiguration
 from flink_agents.api.events.chat_event import ChatRequestEvent
-from flink_agents.api.events.event import Event
+from flink_agents.api.events.event import Event, InputEvent
 from flink_agents.api.memory.long_term_memory import (
     BaseLongTermMemory,
     LongTermMemoryOptions,
@@ -147,13 +147,17 @@ class FlinkRunnerContext(RunnerContext, ExecutionReporter):
         self._j_runner_context = j_runner_context
         self.__agent_plan = AgentPlan.model_validate_json(agent_plan_json)
         self.__resource_cache = ResourceCache(
-            self.__agent_plan.resource_providers, self.__agent_plan.config
+            self.__agent_plan.resource_providers,
+            self.__agent_plan.config,
+            hook_bindings=self.__agent_plan.hook_bindings,
         )
         self.__resource_cache.set_java_resource_adapter(j_resource_adapter)
         # The operator is starting: MCP tools and prompts are discovered now, and
         # an unreachable server fails the start instead of the plan build.
         try:
             discover_mcp_resources(self.__resource_cache)
+            if j_resource_adapter is None:
+                self.__resource_cache.validate_tool_hooks()
         except Exception as failure:
             first_or_logged(
                 failure_of(self.__resource_cache.close), failure, "MCP startup cleanup"
@@ -297,6 +301,17 @@ class FlinkRunnerContext(RunnerContext, ExecutionReporter):
         event : Event
             The event to be processed by the agent system.
         """
+        if event.get_type() == InputEvent.EVENT_TYPE:
+            # Java rejects this as well, but its error would reach the caller only as
+            # the cause of the RuntimeError raised below.
+            action_name = self._j_runner_context.getActionName()
+            msg = (
+                f"Action '{action_name}' cannot send an InputEvent. The framework "
+                "creates an InputEvent for each input record. To trigger another Action "
+                "in the current run, send a custom Event instead, for example "
+                'Event(type="retry").'
+            )
+            raise ValueError(msg)
         store_event_attachments(event, self)
         event_json = event.model_dump_json()
         try:
@@ -422,10 +437,13 @@ class FlinkRunnerContext(RunnerContext, ExecutionReporter):
             scoped_plan.resource_providers,
             scoped_plan.config,
             parent=self.__resource_cache,
+            hook_bindings=scoped_plan.hook_bindings,
         )
         cache.set_java_resource_adapter(j_resource_adapter)
         try:
             discover_mcp_resources(cache)
+            if j_resource_adapter is None:
+                cache.validate_tool_hooks()
         except Exception as failure:
             first_or_logged(failure_of(cache.close), failure, "MCP scope cleanup")
             raise
