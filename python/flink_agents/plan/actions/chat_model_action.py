@@ -26,6 +26,36 @@ from functools import wraps
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Sequence, cast
 from uuid import UUID
 
+
+# --- BEGIN pemja 0.5.7 workaround (auto-applied by flinkagent/scripts) ---
+# Java Map/List cross the JNI boundary as pemja.PyJDict / PyJList, which are
+# NOT subclasses of dict/list. pydantic.model_validate and the checkpoint-stable
+# memory validator (type(v) is dict/list) both reject them. Materialize them
+# recursively into native dict/list before validation or memory writes.
+def _to_native(obj):
+    if obj is None or type(obj) in (bool, int, float, str, bytes):
+        return obj
+    if type(obj) is dict:
+        return {str(k): _to_native(v) for k, v in obj.items()}
+    if type(obj) is list:
+        return [_to_native(v) for v in obj]
+    if hasattr(obj, "items"):
+        try:
+            return {str(k): _to_native(v) for k, v in obj.items()}
+        except Exception:
+            pass
+    if (
+        not isinstance(obj, (str, bytes))
+        and hasattr(obj, "__getitem__")
+        and hasattr(obj, "__iter__")
+    ):
+        try:
+            return [_to_native(v) for v in obj]
+        except Exception:
+            pass
+    return obj
+# --- END pemja 0.5.7 workaround ---
+
 from pydantic import BaseModel
 from pyflink.common import Row
 from pyflink.common.typeinfo import RowTypeInfo
@@ -251,9 +281,9 @@ def _clear_request_context(memory: MemoryObject, request_id: UUID) -> None:
         RETRY_STATS_CONTEXT,
         budget_utils.LOOP_BUDGET_CONTEXT,
     ):
-        context = dict(memory.get(key) or {})
+        context = _to_native(memory.get(key) or {})
         if context.pop(str(request_id), None) is not None:
-            memory.set(key, context)
+            memory.set(key, _to_native(context))
     routing_executor.clear_routing_metadata(memory, request_id)
 
 
@@ -267,7 +297,7 @@ def _serialize_messages(messages: List[ChatMessage]) -> List[Dict]:
 
 def _deserialize_messages(messages: List[Dict]) -> List[ChatMessage]:
     """Reconstruct chat messages from their stored JSON-safe dict form."""
-    return [ChatMessage.model_validate(message) for message in messages]
+    return [ChatMessage.model_validate(_to_native(message)) for message in messages]
 
 
 def _serialize_user_context(user_context: dict[str, Any]) -> dict[str, Any]:
@@ -316,7 +346,7 @@ def _save_tool_request_event_context(
     user_context: dict[str, Any] | None = None,
 ) -> None:
     """Save the context for a specific tool request event."""
-    stored = dict(sensory_memory.get(_TOOL_CALL_CONTEXT) or {})
+    stored = _to_native(sensory_memory.get(_TOOL_CALL_CONTEXT) or {})
     entry = {
         "tool_request_id": str(tool_request_event_id),
         "messages": _serialize_messages(messages),
@@ -329,7 +359,7 @@ def _save_tool_request_event_context(
     if user_context is not None:
         entry[_USER_CONTEXT] = _serialize_user_context(user_context)
     stored[str(initial_request_id)] = entry
-    sensory_memory.set(_TOOL_CALL_CONTEXT, stored)
+    sensory_memory.set(_TOOL_CALL_CONTEXT, _to_native(stored))
 
 
 def _get_tool_request_event_context(
@@ -339,7 +369,7 @@ def _get_tool_request_event_context(
     results: List[ChatMessage],
 ) -> Dict | None:
     """Consume only the pending round of the responding chat."""
-    contexts = dict(sensory_memory.get(_TOOL_CALL_CONTEXT) or {})
+    contexts = _to_native(sensory_memory.get(_TOOL_CALL_CONTEXT) or {})
     key = str(initial_request_id)
     context = contexts.get(key)
     if (
@@ -350,11 +380,11 @@ def _get_tool_request_event_context(
         return None
     history = [*context["messages"], *_serialize_messages(results)]
     contexts[key] = {"messages": history}
-    sensory_memory.set(_TOOL_CALL_CONTEXT, contexts)
+    sensory_memory.set(_TOOL_CALL_CONTEXT, _to_native(contexts))
     restored = {**context, "messages": _deserialize_messages(history)}
     output_schema = restored["output_schema"]
     restored["output_schema"] = (
-        OutputSchema.model_validate(output_schema)
+        OutputSchema.model_validate(_to_native(output_schema))
         if output_schema is not None
         else None
     )
@@ -438,7 +468,7 @@ def _generate_structured_output(
     output = json.loads(_clean_llm_response(response.text))
 
     if isinstance(output_schema, type) and issubclass(output_schema, BaseModel):
-        output = output_schema.model_validate(output)
+        output = output_schema.model_validate(_to_native(output))
     elif isinstance(output_schema, RowTypeInfo):
         field_names = output_schema.get_field_names()
         values = {}
