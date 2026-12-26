@@ -125,11 +125,15 @@ class FunctionTool(Tool):
         self.func.set_java_resource_adapter(adapter)
 
     def _resolve_java_metadata(self, adapter: Any, func: JavaFunction) -> None:
-        flat = adapter.getJavaToolMetadata(
-            func.qualname,
-            func.method_name,
-            func.parameter_types,
-            list(self.injected_args),
+        from flink_agents.plan.resource.java.conversions import _to_native
+
+        flat = _to_native(
+            adapter.getJavaToolMetadata(
+                func.qualname,
+                func.method_name,
+                func.parameter_types,
+                list(self.injected_args),
+            )
         )
         name = self.metadata.name if self.metadata is not None else func.method_name
         self.injected_args = merge_injected_args(

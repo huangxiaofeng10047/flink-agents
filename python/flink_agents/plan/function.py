@@ -377,6 +377,11 @@ def _decode_java_tool_result(value: Any) -> Any:
     Python. Values without the marker are returned unchanged, so a Java tool
     that returns a plain value keeps working.
     """
+    # pemja 0.5.7 returns Java Maps as PyJDict (not a dict subclass); materialize
+    # it recursively before the isinstance/envelope checks below.
+    from flink_agents.plan.resource.java.conversions import _to_native
+
+    value = _to_native(value)
     if not isinstance(value, dict) or value.get(_TOOL_RESULT_MARKER) != "response":
         return value
     return ToolResponse.model_validate(
